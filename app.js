@@ -1,4 +1,4 @@
-/* Homebase front end (app.js), Phase 2.4 (Calendar with done/overdue, payments list, shopping lists) */
+/* Homebase front end (app.js), Phase 2.5 (streamlined tabs, one-tap done, email, list ordering) */
 'use strict';
 
 /* ================= Config comes from config.js ================= */
@@ -16,6 +16,7 @@ const EVENT_HORIZON_DAYS = 30;   // events show in Upcoming only when this close
 const REQUEST_TIMEOUT_MS = 45000;
 const LOCAL_DATA_KEY = 'hb_data';
 const QUEUE_KEY = 'hb_queue';
+const SESSION_KEY = 'hb_session';
 const BAD_REPLY_KEY = 'hb_bad_reply';
 const UNKNOWN_OUTCOME = new Set(['NETWORK', 'TIMEOUT', 'BAD_REPLY']);
 const ICON = {
@@ -24,6 +25,8 @@ const ICON = {
   right: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>',
   plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   dots: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.6" class="fill"/><circle cx="12" cy="12" r="1.6" class="fill"/><circle cx="19" cy="12" r="1.6" class="fill"/></svg>',
+  grip: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h14M5 12h14M5 16h14"/></svg>',
+  help: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.4 2.3c-.7.3-1 .8-1 1.5v.4"/><circle cx="12" cy="16.8" r="1" class="fill"/></svg>',
 };
 
 /* ================= State ================= */
@@ -43,14 +46,16 @@ const S = {
   fromLocal: false,     // true while showing the saved copy, before the server replies
   syncedAt: 0,          // when the server last confirmed the data
   timing: null,         // last request timing, shown in More > Account
-  tab: 'upcoming',
+  tab: 'home',
+  homeView: store.get('hb_view') === 'month' ? 'month' : 'list',
   who: store.get('hb_who') === 'mine' ? 'mine' : 'all',
   typeFilter: 'all',
-  cal: { mode: 'month', cursor: null, selected: null },
+  cal: { cursor: null, selected: null },
   bills: { period: 'month', cursor: null, cats: [], billId: '', payer: '', sort: 'new' },
-  list: { id: store.get('hb_list') || '', store: '' },
-  selecting: false,
-  picked: new Set(),
+  older: [],            // payments older than the server sends by default, loaded on request
+  olderFrom: '',        // how far back those go
+  list: { id: store.get('hb_list') || '', store: '', sort: store.get('hb_list_sort') || 'store' },
+  recentAll: false,
   busy: 0,
   hashOpened: false,
 };
@@ -238,7 +243,7 @@ function occMap(start, end, withDone) {
 
 /** Done and paid records, shown on the date they were due (same as in Google Calendar). */
 function doneOccurrences(start, end) {
-  return S.data.completions
+  return allCompletions()
     .filter((c) => c.kind === 'done' && c.dueDate && c.dueDate >= start && c.dueDate <= end)
     .map((c) => {
       const live = itemById(c.itemId);
@@ -248,6 +253,13 @@ function doneOccurrences(start, end) {
     .filter((o) => (S.typeFilter === 'all' || o.item.type === S.typeFilter)
       && (S.who !== 'mine' || assignees(o.item).includes(me()) || o.done.by === me() || o.done.paidBy === me()));
 }
+/** Recent records from the server plus any older ones loaded on request. */
+function allCompletions() {
+  if (!S.older.length) return S.data.completions;
+  const seen = new Set(S.data.completions.map((c) => c.id));
+  return S.data.completions.concat(S.older.filter((c) => !seen.has(c.id)));
+}
+
 function sortOcc(a, b) {
   return a.date.localeCompare(b.date) || (a.time || '99').localeCompare(b.time || '99') || a.item.title.localeCompare(b.item.title);
 }
@@ -276,6 +288,23 @@ function loadQueue(email) {
 }
 
 /* ================= API ================= */
+/** A Homebase session ("hb1.<payload>.<sig>") carries its email and expiry in readable form. */
+function readSession(tok) {
+  try {
+    const b = String(tok).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const p = JSON.parse(decodeURIComponent(escape(atob(b))));
+    return p && p.e && p.x ? { email: String(p.e).toLowerCase(), exp: Number(p.x) } : null;
+  } catch (e) { return null; }
+}
+function adoptSession(tok) {
+  const c = readSession(tok);
+  if (!c) return;
+  S.token = tok;
+  S.claims = c;
+  store.set(SESSION_KEY, tok);
+  store.del('hb_token'); // the Google sign-in is no longer needed
+}
+
 async function api(action, payload = {}, opts = {}) {
   await ensureFreshToken();
   setBusy(1);
@@ -288,8 +317,9 @@ async function api(action, payload = {}, opts = {}) {
         const j = await postOnce(action, payload);
         S.timing = { action, totalMs: Math.round(performance.now() - t0), server: j.ms || null };
         console.info('[Homebase]', action, S.timing);
+        if (j.session) adoptSession(j.session);
         if (!j.ok) throw Object.assign(new Error(j.error || 'Something went wrong.'), { code: j.code });
-        return j.data;
+        return opts.raw ? j : j.data;
       } catch (e) {
         lastErr = e;
         if (!UNKNOWN_OUTCOME.has(e.code)) throw e;
@@ -463,7 +493,7 @@ const APPLY = {
       if (d.listItems.some((y) => y.id === x.id)) return;
       const same = d.listItems.find((y) => y.listId === x.listId && y.name.toLowerCase() === x.name.toLowerCase());
       if (same) Object.assign(same, { checked: '', checkedBy: '', checkedAt: '', store: x.store || same.store, qty: x.qty || same.qty });
-      else d.listItems.push({ id: x.id, listId: x.listId, name: x.name, store: x.store || '', qty: x.qty || '', checked: '', checkedBy: '', checkedAt: '', status: 'active', createdBy: by, createdAt: nowIso(), updatedAt: nowIso() });
+      else d.listItems.push({ id: x.id, listId: x.listId, name: x.name, store: x.store || '', qty: x.qty || '', checked: '', checkedBy: '', checkedAt: '', status: 'active', pos: String(x.pos || Date.now()), createdBy: by, createdAt: nowIso(), updatedAt: nowIso() });
       const mem = d.listMemory[x.listId] = d.listMemory[x.listId] || {};
       const k = x.name.toLowerCase();
       delete mem[k];
@@ -479,6 +509,17 @@ const APPLY = {
     if (x) Object.assign(x, { checked: p.checked ? 'yes' : '', checkedBy: p.checked ? by : '', checkedAt: p.checked ? nowIso() : '' });
   },
   deleteListItem(d, p) { d.listItems = (d.listItems || []).filter((y) => y.id !== p.id); },
+  moveListItem(d, p) {
+    const x = (d.listItems || []).find((y) => y.id === p.id);
+    if (!x) return;
+    if (p.store !== undefined) x.store = p.store;
+    if (p.pos !== undefined) x.pos = String(p.pos);
+  },
+  setPrefs(d, p) {
+    const u = d.users.find((x) => x.email === d.me.email);
+    if (u) u.digest = p.digest;
+    d.me.digest = p.digest;
+  },
   clearChecked(d, p) { d.listItems = (d.listItems || []).filter((y) => !(y.listId === p.listId && y.checked === 'yes')); },
   inviteUser(d, p) {
     const email = String(p.email).toLowerCase();
@@ -505,6 +546,8 @@ const LANDED = {
   toggleListItem: (d, p) => (d.listItems || []).some((y) => y.id === p.id && (y.checked === 'yes') === !!p.checked),
   deleteListItem: (d, p) => !(d.listItems || []).some((y) => y.id === p.id),
   clearChecked: (d, p) => !(d.listItems || []).some((y) => y.listId === p.listId && y.checked === 'yes'),
+  moveListItem: (d, p) => (d.listItems || []).some((y) => y.id === p.id && Number(y.pos) === Number(p.pos)),
+  setPrefs: (d, p) => d.me.digest === p.digest,
   archiveItem: (d, p) => d.items.some((i) => i.id === p.id && i.status === 'archived'),
   restoreItem: (d, p) => d.items.some((i) => i.id === p.id && i.status === 'active'),
   book: (d, p) => d.items.some((i) => i.id === p.id && i.stage === 'booked' && i.apptDate === p.apptDate),
@@ -521,7 +564,6 @@ function rebuild() {
   S.data = d;
   if (!S.cal.cursor) { S.cal.cursor = today(); S.cal.selected = today(); }
   if (!S.bills.cursor) S.bills.cursor = today();
-  S.picked.forEach((id) => { const i = itemById(id); if (!i || !canComplete(i)) S.picked.delete(id); });
   render();
 }
 
@@ -683,6 +725,8 @@ function showSignIn(msg) {
 /** keepLocal: an expired sign-in keeps the saved copy so the next sign-in opens instantly. */
 function signOut(msg, opts = {}) {
   store.del('hb_token');
+  store.del(SESSION_KEY);
+  S.older = []; S.olderFrom = '';
   if (!opts.keepLocal) { store.del(LOCAL_DATA_KEY); store.del(QUEUE_KEY); S.queue = []; }
   S.token = null; S.claims = null; S.data = null; S.server = null; S.fromLocal = false;
   closeAllSheets();
@@ -698,6 +742,15 @@ function boot() {
     return;
   }
   applyTheme();
+  // A Homebase session lasts 30 days, so most opens skip Google entirely.
+  const sess = store.get(SESSION_KEY);
+  const sc = sess && readSession(sess);
+  if (sc && sc.exp * 1000 > Date.now() + 60000) {
+    S.token = sess;
+    S.claims = sc;
+    load();
+    return;
+  }
   const saved = store.get('hb_token');
   const c = saved && decodeJwt(saved);
   if (!c) { showSignIn(); return; }
@@ -817,14 +870,11 @@ function installRowHTML() {
 function render() {
   if (!S.data) return;
   $('#today-label').textContent = fmt(today(), { weekday: 'long', month: 'long', day: 'numeric' });
-  const views = { upcoming: renderUpcoming, calendar: renderCalendar, lists: renderLists, bills: renderBills, more: renderMore };
+  const views = { home: renderHome, lists: renderLists, money: renderMoney, more: renderMore };
   $('#main').innerHTML = views[S.tab]();
-  $('#fab').hidden = S.tab === 'lists';
-  document.body.classList.toggle('on-lists', S.tab === 'lists');
   document.querySelectorAll('.tabbar [data-tab]').forEach((b) => {
     if (b.dataset.tab === S.tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
-  renderSelectBar();
 }
 
 function filtersHTML() {
@@ -840,43 +890,85 @@ function filtersHTML() {
   </div>`;
 }
 
+const stubHTML = (d) => `<span class="stub" aria-hidden="true"><small>${fmt(d, { weekday: 'short' })}</small><b>${toD(d).getUTCDate()}</b><small>${fmt(d, { month: 'short' })}</small></span>`;
+
 function doneRowHTML(o) {
   const i = o.item;
   const c = o.done;
   const paid = c.amount !== '' ? `Paid ${peso(c.amount)}` : (i.type === 'bill' ? 'Paid' : 'Done');
   const by = displayName(c.paidBy || c.by);
-  return `<button class="row t-${i.type} is-done" data-act="${o.gone ? 'noop' : 'open'}" data-id="${esc(i.id)}">
-    <span class="stub" aria-hidden="true"><small>${fmt(o.date, { weekday: 'short' })}</small><b>${toD(o.date).getUTCDate()}</b><small>${fmt(o.date, { month: 'short' })}</small></span>
-    <span class="body">
-      <span class="title"><span class="done-check" aria-hidden="true">✓</span> ${esc(i.title)}</span>
-      <span class="meta"><span>${paid} ${c.doneDate !== c.dueDate ? 'on ' + fmtShort(c.doneDate) + ' ' : ''}by ${esc(by)}</span></span>
-    </span>
-  </button>`;
+  return `<div class="row t-${i.type} is-done">
+    <button class="row-main" data-act="${o.gone ? 'noop' : 'open'}" data-id="${esc(i.id)}">
+      ${stubHTML(o.date)}
+      <span class="body">
+        <span class="title"><span class="done-check" aria-hidden="true">✓</span> ${esc(i.title)}</span>
+        <span class="meta"><span>${paid} ${c.doneDate !== c.dueDate ? 'on ' + fmtShort(c.doneDate) + ' ' : ''}by ${esc(by)}</span></span>
+      </span>
+    </button>
+  </div>`;
 }
 
+/**
+ * One item. The round tick on the left marks it done (or paid) in one tap; a "Book the vendor"
+ * row opens the booking form instead, since that needs a date. Tapping the rest opens the item.
+ */
 function rowHTML(o) {
   if (o.done) return doneRowHTML(o);
   const i = o.item;
   const late = o.date < today() && i.type !== 'event';
   const note = o.note != null ? o.note : '';
   const meta = [`<span class="${late ? 'late' : ''}">${rel(o.date)}${o.time ? ', ' + fmtTime(o.time) : ''}</span>`];
-  if (i.type === 'bill' && i.amount) meta.push(`<span>${peso(i.amount)}</span>`);
+  if (i.amount && i.type !== 'event') meta.push(`<span>${peso(i.amount)}</span>`);
   if (i.type === 'bill' && i.category) meta.push(`<span>${esc(i.category)}</span>`);
-  const pick = S.selecting && canComplete(i) && !o.projected ? `<span class="pick${S.picked.has(i.id) ? ' on' : ''}" aria-hidden="true"></span>` : '';
-  return `<button class="row t-${i.type}${late ? ' is-late' : ''}${o.projected ? ' ghost' : ''}" data-act="open" data-id="${i.id}"${S.selecting ? ` aria-pressed="${S.picked.has(i.id)}"` : ''}>
-    ${pick}
-    <span class="stub" aria-hidden="true"><small>${fmt(o.date, { weekday: 'short' })}</small><b>${toD(o.date).getUTCDate()}</b><small>${fmt(o.date, { month: 'short' })}</small></span>
-    <span class="body">
-      <span class="title">${esc(i.title)}</span>
-      ${note ? `<span class="sub">${esc(note)}</span>` : ''}
-      <span class="meta">${meta.join('')}</span>
-    </span>
-    <span class="who">${assignees(i).slice(0, 3).map(avatar).join('')}</span>
-  </button>`;
+  const tickable = !o.projected && canComplete(i);
+  const tickLabel = o.stage === 'to_book' ? `Mark ${i.title} booked` : `Mark ${i.title} ${i.type === 'bill' ? 'paid' : 'done'}`;
+  const tick = tickable
+    ? `<button class="row-tick" data-act="quick-done" data-id="${i.id}" aria-label="${esc(tickLabel)}"><span class="tick round${o.stage === 'to_book' ? ' book' : ''}" aria-hidden="true"></span></button>`
+    : '<span class="row-tick-space" aria-hidden="true"></span>';
+  return `<div class="row t-${i.type}${late ? ' is-late' : ''}${o.projected ? ' ghost' : ''}">
+    ${tick}
+    <button class="row-main" data-act="open" data-id="${i.id}">
+      ${stubHTML(o.date)}
+      <span class="body">
+        <span class="title">${esc(i.title)}</span>
+        ${note ? `<span class="sub">${esc(note)}</span>` : ''}
+        <span class="meta">${meta.join('')}</span>
+      </span>
+      <span class="who">${assignees(i).slice(0, 3).map(avatar).join('')}</span>
+    </button>
+  </div>`;
 }
 
-/* ----- Upcoming ----- */
-function renderUpcoming() {
+/** "2 overdue · 3 due this week · ₱14,356 to pay", for whatever the filters show. */
+function summaryHTML() {
+  const t = today();
+  const weekEnd = addDays(t, 6);
+  const due = filteredItems().filter((i) => i.type !== 'event').map((i) => ({ item: i, ...view(i) }));
+  const overdue = due.filter((o) => o.date < t);
+  const week = due.filter((o) => o.date >= t && o.date <= weekEnd);
+  // Money is counted when it's due to be paid, not at the "book the vendor" step.
+  const money = overdue.concat(week).filter((o) => o.stage !== 'to_book').reduce((s, o) => s + (Number(o.item.amount) || 0), 0);
+  const bits = [];
+  if (overdue.length) bits.push(`<b class="late">${overdue.length} overdue</b>`);
+  bits.push(`${week.length} due this week`);
+  if (money) bits.push(`${peso(money)} to pay`);
+  return `<p class="summary">${bits.join(' · ')}</p>`;
+}
+
+function homeHeadHTML() {
+  return `${installBannerHTML()}<div class="head-row"><h2 class="h">Upcoming</h2>
+      <div class="seg" role="group" aria-label="View">
+        <button data-act="home-view" data-v="list" aria-pressed="${S.homeView === 'list'}">List</button>
+        <button data-act="home-view" data-v="month" aria-pressed="${S.homeView === 'month'}">Month</button>
+      </div></div>
+    ${summaryHTML()}${filtersHTML()}`;
+}
+
+function renderHome() {
+  return S.homeView === 'month' ? renderMonth() : renderList();
+}
+
+function renderList() {
   const t = today();
   const weekEnd = addDays(t, 6);
   const horizon = addDays(t, EVENT_HORIZON_DAYS);
@@ -888,78 +980,79 @@ function renderUpcoming() {
     ['Next 7 days', rows.filter((o) => o.date >= t && o.date <= weekEnd), ''],
     ['Later', rows.filter((o) => o.date > weekEnd), ''],
   ].filter((g) => g[1].length);
-
-  const selectBtn = isAdmin()
-    ? `<button class="btn sm quiet" data-act="select">${S.selecting ? 'Cancel' : 'Select'}</button>` : '';
   const body = groups.length
     ? groups.map(([label, list, cls]) => `<h3 class="group-h ${cls}">${label} <span class="count">${list.length}</span></h3>
         <div class="list">${list.map(rowHTML).join('')}</div>`).join('')
     : `<div class="empty"><strong>${S.who === 'mine' || S.typeFilter !== 'all' ? 'Nothing matches these filters' : 'Nothing scheduled yet'}</strong>
         Tap + to add upkeep, a bill, a family date or a task.</div>`;
-  return `${installBannerHTML()}<div class="head-row"><h2 class="h">Upcoming</h2>${selectBtn}</div>${filtersHTML()}${body}`;
+  return `${homeHeadHTML()}${body}${recentHTML()}`;
 }
 
-function renderSelectBar() {
-  const bar = $('#selectbar');
-  if (!S.selecting || S.tab !== 'upcoming') { bar.hidden = true; return; }
-  bar.hidden = false;
-  bar.innerHTML = `<span class="n">${S.picked.size} selected</span>
-    <button class="btn sm" data-act="select">Cancel</button>
-    <button class="btn sm primary" data-act="bulk-done" ${S.picked.size ? '' : 'disabled'}>Mark done</button>`;
-}
-
-/* ----- Calendar ----- */
-function renderCalendar() {
+function renderMonth() {
   const c = S.cal;
-  let label, grid;
-  if (c.mode === 'month') {
-    const start = weekStart(monthStart(c.cursor));
-    const end = addDays(start, 41);
-    const map = occMap(start, end, true);
-    const t = today();
-    label = fmt(c.cursor, { month: 'long', year: 'numeric' });
-    const dows = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-dow">${d}</div>`).join('');
-    let cells = '';
-    for (let k = 0; k < 42; k++) {
-      const d = addDays(start, k);
-      const list = map[d] || [];
-      const out = d.slice(0, 7) !== c.cursor.slice(0, 7);
-      const dots = list.slice(0, 3).map((o) => `<span class="dot t-${o.item.type}${o.done ? ' is-done' : o.date < t && o.item.type !== 'event' ? ' is-late' : ''}"></span>`).join('')
-        + (list.length > 3 ? '<span class="more-dot">+</span>' : '');
-      cells += `<button class="cal-cell${out ? ' out' : ''}${d === t ? ' today' : ''}${d === c.selected ? ' sel' : ''}" data-act="cal-day" data-d="${d}" aria-label="${fmtLong(d)}, ${list.length} item${list.length === 1 ? '' : 's'}">
-        <span class="n">${toD(d).getUTCDate()}</span><span class="dots">${dots}</span></button>`;
-    }
-    const sel = map[c.selected] || [];
-    grid = `<div class="cal-grid">${dows}${cells}</div>
-      <h3 class="day-h${c.selected === t ? ' today' : ''}">${fmt(c.selected, { weekday: 'long', month: 'long', day: 'numeric' })}</h3>
-      ${sel.length ? `<div class="list">${sel.map(rowHTML).join('')}</div>` : '<p class="day-empty">Nothing on this day.</p>'}`;
-  } else {
-    const start = weekStart(c.cursor);
-    const end = addDays(start, 6);
-    const map = occMap(start, end, true);
-    const t = today();
-    label = `${fmtShort(start)} – ${fmtShort(end)}`;
-    grid = '';
-    for (let k = 0; k < 7; k++) {
-      const d = addDays(start, k);
-      const list = map[d] || [];
-      grid += `<h3 class="day-h${d === t ? ' today' : ''}">${fmt(d, { weekday: 'long', month: 'short', day: 'numeric' })}</h3>
-        ${list.length ? `<div class="list">${list.map(rowHTML).join('')}</div>` : '<p class="day-empty">Nothing scheduled.</p>'}`;
-    }
+  const start = weekStart(monthStart(c.cursor));
+  const end = addDays(start, 41);
+  const map = occMap(start, end, true);
+  const t = today();
+  const dows = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => `<div class="cal-dow">${d}</div>`).join('');
+  let cells = '';
+  for (let k = 0; k < 42; k++) {
+    const d = addDays(start, k);
+    const list = map[d] || [];
+    const out = d.slice(0, 7) !== c.cursor.slice(0, 7);
+    const dots = list.slice(0, 3).map((o) => `<span class="dot t-${o.item.type}${o.done ? ' is-done' : o.date < t && o.item.type !== 'event' ? ' is-late' : ''}"></span>`).join('')
+      + (list.length > 3 ? '<span class="more-dot">+</span>' : '');
+    cells += `<button class="cal-cell${out ? ' out' : ''}${d === t ? ' today' : ''}${d === c.selected ? ' sel' : ''}" data-act="cal-day" data-d="${d}" aria-label="${fmtLong(d)}, ${list.length} item${list.length === 1 ? '' : 's'}">
+      <span class="n">${toD(d).getUTCDate()}</span><span class="dots">${dots}</span></button>`;
   }
-  return `<div class="head-row"><h2 class="h">Calendar</h2>
-      <div class="seg" role="group" aria-label="Calendar view">
-        <button data-act="cal-mode" data-v="month" aria-pressed="${c.mode === 'month'}">Month</button>
-        <button data-act="cal-mode" data-v="week" aria-pressed="${c.mode === 'week'}">Week</button>
-      </div></div>
-    ${filtersHTML()}
+  const sel = map[c.selected] || [];
+  return `${homeHeadHTML()}
     <div class="cal-bar">
-      <button class="icon" data-act="cal-prev" aria-label="Previous">${ICON.left}</button>
-      <span class="label">${label}</span>
+      <button class="icon" data-act="cal-prev" aria-label="Previous month">${ICON.left}</button>
+      <span class="label">${fmt(c.cursor, { month: 'long', year: 'numeric' })}</span>
       <button class="btn sm quiet" data-act="cal-today">Today</button>
-      <button class="icon" data-act="cal-next" aria-label="Next">${ICON.right}</button>
+      <button class="icon" data-act="cal-next" aria-label="Next month">${ICON.right}</button>
     </div>
-    ${grid}`;
+    <div class="cal-grid">${dows}${cells}</div>
+    <h3 class="day-h${c.selected === t ? ' today' : ''}">${fmt(c.selected, { weekday: 'long', month: 'long', day: 'numeric' })}</h3>
+    ${sel.length ? `<div class="list">${sel.map(rowHTML).join('')}</div>` : '<p class="day-empty">Nothing on this day.</p>'}`;
+}
+
+/** What the family did lately: paid, done, skipped, added. Newest first. */
+function recentHTML() {
+  const since = Date.now() - 14 * 864e5;
+  const when = (iso) => { const ms = Date.parse(iso); return isNaN(ms) ? 0 : ms; };
+  const feed = [];
+  S.data.completions.forEach((c) => {
+    const at = when(c.at);
+    if (at < since || c.by === 'calendar') return;
+    const it = itemById(c.itemId);
+    const title = (it && it.title) || c.itemTitle;
+    const verb = c.kind === 'skipped' ? 'skipped' : c.amount !== '' ? 'paid' : 'finished';
+    feed.push({ at, who: c.by, id: it ? it.id : '', text: `${verb} ${title}${c.amount !== '' ? ' · ' + peso(c.amount) : ''}` });
+  });
+  S.data.items.forEach((i) => {
+    const at = when(i.createdAt);
+    if (at < since || !i.createdBy || i.createdBy === 'calendar') return;
+    feed.push({ at, who: i.createdBy, id: i.status === 'active' ? i.id : '', text: `added ${i.title}` });
+  });
+  if (!feed.length) return '';
+  feed.sort((a, b) => b.at - a.at);
+  const shown = S.recentAll ? feed.slice(0, 20) : feed.slice(0, 4);
+  const ago = (ms) => {
+    const mins = Math.round((Date.now() - ms) / 60000);
+    if (mins < 60) return mins <= 1 ? 'just now' : `${mins}m ago`;
+    const hrs = Math.round(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    const days = Math.round(hrs / 24);
+    return days === 1 ? 'yesterday' : `${days} days ago`;
+  };
+  return `<h3 class="group-h">Recent activity</h3>
+    <ul class="recent">${shown.map((f) => `<li>
+      <button class="recent-row" data-act="${f.id ? 'open' : 'noop'}" data-id="${esc(f.id)}">
+        ${avatar(f.who)}<span class="what"><b>${f.who === me() ? 'You' : esc(displayName(f.who).split(' ')[0])}</b> ${esc(f.text)}</span>
+        <small>${ago(f.at)}</small></button></li>`).join('')}</ul>
+    ${feed.length > 4 ? `<button class="btn sm quiet" data-act="recent-more">${S.recentAll ? 'Show less' : 'Show more'}</button>` : ''}`;
 }
 
 /* ----- Bills ----- */
@@ -978,7 +1071,7 @@ function periodRange() {
 /** Every logged payment: bills plus upkeep and tasks done with an amount. */
 function billPayments() {
   const cats = S.bills.cats;
-  return S.data.completions.filter((c) => c.kind === 'done' && c.amount !== '' && !isNaN(Number(c.amount)))
+  return allCompletions().filter((c) => c.kind === 'done' && c.amount !== '' && !isNaN(Number(c.amount)))
     .filter((c) => !cats.length || cats.includes(c.category || 'Uncategorized'));
 }
 
@@ -1022,7 +1115,39 @@ function paymentsHTML(inPeriod, r) {
     ${list}`;
 }
 
-function renderBills() {
+/** Bills still to pay in the next 30 days, overdue ones included. */
+function billsDueHTML() {
+  const end = addDays(today(), 30);
+  const due = S.data.items.filter((i) => i.type === 'bill' && i.status === 'active')
+    .map((i) => ({ item: i, ...view(i) })).filter((o) => o.date <= end);
+  if (!due.length) return '';
+  const total = due.reduce((t, o) => t + (Number(o.item.amount) || 0), 0);
+  return `<button class="due-line" data-act="go-bills">
+      <span><b>${peso(total)}</b> in bills due in the next 30 days</span>
+      <span class="due-n">${due.length} bill${due.length === 1 ? '' : 's'} ${ICON.right}</span>
+    </button>`;
+}
+
+function olderButtonHTML(r) {
+  const from = S.data.historyFrom;
+  if (!from || r.start >= from || (S.olderFrom && S.olderFrom <= r.start)) return '';
+  return `<button class="btn sm quiet older-btn" data-act="load-older" data-from="${r.start}">Load payments before ${fmt(from, { month: 'short', year: 'numeric' })}</button>`;
+}
+
+function openCategories() {
+  const cats = S.data.categories.map((c) => `<button class="chip" data-act="cat-del" data-v="${esc(c)}" aria-label="Remove ${esc(c)}">${esc(c)}<span class="x">${ICON.x}</span></button>`).join('');
+  openSheet(`${sheetHead('Spending categories')}
+    <div class="sheet-body">
+      <p class="hint" style="margin-top:0">Used for bills and for what upkeep and tasks cost. Tap one to remove it. Past payments keep theirs.</p>
+      <div class="chips">${cats}</div>
+      <form id="cat-form" class="inline" style="margin-top:14px" novalidate>
+        <input name="cat" placeholder="New category" autocomplete="off" aria-label="New category">
+        <button class="btn" type="submit">Add</button>
+      </form>
+    </div>`, { small: true });
+}
+
+function renderMoney() {
   const b = S.bills;
   const r = periodRange();
   const pays = billPayments();
@@ -1050,12 +1175,11 @@ function renderBills() {
 
   const allCats = [...new Set([...S.data.categories, ...pays.map((c) => c.category || 'Uncategorized')])];
   const chips = [`<button class="chip" data-act="bill-cat" data-v="" aria-pressed="${!b.cats.length}">All</button>`]
-    .concat(allCats.map((c) => `<button class="chip" data-act="bill-cat" data-v="${esc(c)}" aria-pressed="${b.cats.includes(c)}">${esc(c)}</button>`)).join('');
+    .concat(allCats.map((c) => `<button class="chip" data-act="bill-cat" data-v="${esc(c)}" aria-pressed="${b.cats.includes(c)}">${esc(c)}</button>`))
+    .concat(['<button class="chip quiet-chip" data-act="cats-edit">Edit</button>']).join('');
 
-  const bills = S.data.items.filter((i) => i.type === 'bill' && i.status === 'active')
-    .map((i) => ({ item: i, ...view(i) })).sort(sortOcc);
-
-  return `<div class="head-row"><h2 class="h">Bills</h2></div>
+  return `<div class="head-row"><h2 class="h">Money</h2></div>
+    ${billsDueHTML()}
     <section class="panel" aria-label="Spending summary">
       <div class="seg full" role="group" aria-label="Period">
         ${['month', 'quarter', 'year'].map((p) => `<button data-act="bill-period" data-v="${p}" aria-pressed="${b.period === p}">${p[0].toUpperCase() + p.slice(1)}</button>`).join('')}
@@ -1073,11 +1197,9 @@ function renderBills() {
           <div class="top-line"><span>${esc(k)}</span><span class="amt">${peso(v)}</span></div>
           <div class="track"><div class="fillbar" style="width:${Math.max(2, (v / maxCat) * 100).toFixed(1)}%"></div></div></li>`).join('')}</ul>`
         : '<p class="day-empty">No payments logged in this period.</p>'}
+      ${olderButtonHTML(r)}
     </section>
-    ${paymentsHTML(inPeriod, r)}
-    <h3 class="group-h">Your bills <span class="count">${bills.length}</span></h3>
-    ${bills.length ? `<div class="list">${bills.map(rowHTML).join('')}</div>`
-      : '<div class="empty"><strong>No bills yet</strong>Tap + and choose Bill to track a due date and what you pay.</div>'}`;
+    ${paymentsHTML(inPeriod, r)}`;
 }
 
 /* ----- Shopping lists ----- */
@@ -1111,6 +1233,21 @@ function parseListLine(line, listId) {
   const known = memoryOf(listId)[text.toLowerCase()];
   if (known) { text = known.name; if (!store) store = known.store || ''; }
   return { name: text.slice(0, 80), store: store.slice(0, 40), qty: qty.slice(0, 40) };
+}
+
+const LIST_SORTS = [['store', 'Store'], ['custom', 'My order'], ['az', 'A–Z'], ['new', 'Newest']];
+const posOf = (x) => { const n = Number(x.pos); return x.pos !== '' && x.pos != null && isFinite(n) ? n : (Date.parse(x.createdAt) || 0); };
+const canDrag = () => S.list.sort === 'store' || S.list.sort === 'custom';
+
+/** Unticked first, in the chosen order; ticked ones at the bottom, most recent first. */
+function orderItems(items) {
+  const open = items.filter((x) => x.checked !== 'yes');
+  const done = items.filter((x) => x.checked === 'yes').sort((a, b) => String(b.checkedAt).localeCompare(String(a.checkedAt)));
+  const by = {
+    az: (a, b) => a.name.localeCompare(b.name),
+    new: (a, b) => String(b.createdAt).localeCompare(String(a.createdAt)),
+  }[S.list.sort] || ((a, b) => posOf(a) - posOf(b));
+  return open.sort(by).concat(done);
 }
 
 function storesOf(listId) {
@@ -1147,15 +1284,22 @@ function renderLists() {
 
   const onList = new Set(items.map((x) => x.name.toLowerCase()));
 
-  const groups = (S.list.store ? [S.list.store] : stores).map((st) => {
-    const inStore = shown.filter((x) => (x.store || ANYWHERE) === st)
-      .sort((a, b) => (a.checked === 'yes') - (b.checked === 'yes') ||
-        (a.checked === 'yes' ? String(b.checkedAt).localeCompare(String(a.checkedAt)) : String(a.createdAt).localeCompare(String(b.createdAt))));
-    if (!inStore.length) return '';
-    const open = inStore.filter((x) => x.checked !== 'yes').length;
-    return `<h3 class="group-h">${esc(st)} <span class="count">${open}</span></h3>
-      <div class="list">${inStore.map(listItemHTML).join('')}</div>`;
-  }).join('');
+  let groups = '';
+  if (S.list.sort === 'store') {
+    groups = (S.list.store ? [S.list.store] : stores).map((st) => {
+      const inStore = orderItems(shown.filter((x) => (x.store || ANYWHERE) === st));
+      if (!inStore.length) return '';
+      const open = inStore.filter((x) => x.checked !== 'yes').length;
+      return `<h3 class="group-h">${esc(st)} <span class="count">${open}</span></h3>
+        <div class="list" data-store="${esc(st === ANYWHERE ? '' : st)}">${inStore.map((x) => listItemHTML(x)).join('')}</div>`;
+    }).join('');
+  } else if (shown.length) {
+    groups = `<div class="list list-flat">${orderItems(shown).map((x) => listItemHTML(x, true)).join('')}</div>`;
+  }
+  const tools = items.length ? `<div class="list-tools">
+      <div class="seg" role="group" aria-label="Sort">
+        ${LIST_SORTS.map(([v, l]) => `<button data-act="list-sort" data-v="${v}" aria-pressed="${S.list.sort === v}">${l}</button>`).join('')}
+      </div></div>` : '';
 
   return `<div class="head-row"><h2 class="h">${esc(list.name)}</h2>
       ${checkedCount ? `<button class="btn sm quiet" data-act="list-clear">Clear bought (${checkedCount})</button>` : ''}</div>
@@ -1165,6 +1309,7 @@ function renderLists() {
       <button class="btn primary" type="submit" aria-label="Add">${ICON.plus}</button>
     </form>
     ${suggestionChips(list.id, onList)}
+    ${tools}
     ${storeChips}
     ${groups || `<div class="empty"><strong>Nothing on ${esc(list.name)}</strong>Add items above. Paste several lines to add them all at once.</div>`}`;
 }
@@ -1180,17 +1325,90 @@ function suggestionChips(listId, onList) {
   </div>`;
 }
 
-function listItemHTML(x) {
+function listItemHTML(x, showStore) {
   const on = x.checked === 'yes';
-  return `<div class="li-row${on ? ' done' : ''}">
+  const drag = !on && canDrag();
+  const meta = [x.qty, showStore && x.store ? x.store : ''].filter(Boolean).join(' · ');
+  return `<div class="li-row${on ? ' done' : ''}" data-id="${x.id}"${drag ? ' data-drag="1"' : ''} data-store="${esc(x.store || '')}">
+    ${drag ? `<span class="li-handle" data-handle aria-label="Drag to reorder ${esc(x.name)}" role="button" tabindex="-1">${ICON.grip}</span>` : '<span class="li-handle-space"></span>'}
     <button class="li-main" data-act="list-toggle" data-id="${x.id}" aria-pressed="${on}">
       <span class="tick${on ? ' on' : ''}" aria-hidden="true"></span>
-      <span class="body"><span class="title">${esc(x.name)}</span>${x.qty ? `<span class="meta">${esc(x.qty)}</span>` : ''}</span>
+      <span class="body"><span class="title">${esc(x.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}</span>
       ${on && x.checkedBy ? `<span class="who">${avatar(x.checkedBy)}</span>` : ''}
     </button>
     <button class="icon li-edit" data-act="list-edit" data-id="${x.id}" aria-label="Edit ${esc(x.name)}">${ICON.dots}</button>
   </div>`;
 }
+
+/* ----- Drag and drop (touch and mouse), from the ≡ handle ----- */
+let drag = null;
+
+document.addEventListener('pointerdown', (ev) => {
+  const handle = ev.target.closest('[data-handle]');
+  if (!handle || ev.button > 0) return;
+  const row = handle.closest('.li-row');
+  if (!row) return;
+  ev.preventDefault();
+  drag = { row, id: row.dataset.id, startY: ev.clientY, target: null, after: false, pointerId: ev.pointerId };
+  try { handle.setPointerCapture(ev.pointerId); } catch (e) { /* older browsers */ }
+  row.classList.add('dragging');
+  document.body.classList.add('is-dragging');
+});
+
+document.addEventListener('pointermove', (ev) => {
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+  ev.preventDefault();
+  drag.row.style.transform = `translateY(${ev.clientY - drag.startY}px)`;
+  // Keep scrolling when the finger nears the top or bottom of the screen.
+  if (ev.clientY < 90) { window.scrollBy(0, -14); drag.startY += 14; }
+  else if (ev.clientY > window.innerHeight - 130) { window.scrollBy(0, 14); drag.startY -= 14; }
+  const rows = [...document.querySelectorAll('.li-row[data-drag]')].filter((r) => r !== drag.row);
+  let best = null;
+  let bestDist = Infinity;
+  rows.forEach((r) => {
+    const b = r.getBoundingClientRect();
+    const mid = b.top + b.height / 2;
+    const dist = Math.abs(ev.clientY - mid);
+    if (dist < bestDist) { bestDist = dist; best = { r, after: ev.clientY > mid }; }
+  });
+  document.querySelectorAll('.drop-before, .drop-after').forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+  if (best) { best.r.classList.add(best.after ? 'drop-after' : 'drop-before'); drag.target = best.r; drag.after = best.after; }
+});
+
+function endDrag(ev) {
+  if (!drag || (ev && ev.pointerId !== drag.pointerId)) return;
+  const d = drag;
+  drag = null;
+  document.body.classList.remove('is-dragging');
+  d.row.classList.remove('dragging');
+  d.row.style.transform = '';
+  document.querySelectorAll('.drop-before, .drop-after').forEach((r) => r.classList.remove('drop-before', 'drop-after'));
+  if (!d.target || ev.type === 'pointercancel') return;
+
+  // Neighbours in the drop position decide the new place; in Store view the target's group decides the store.
+  const sameGroup = S.list.sort === 'store'
+    ? [...d.target.parentElement.querySelectorAll('.li-row[data-drag]')]
+    : [...document.querySelectorAll('.li-row[data-drag]')];
+  const order = sameGroup.filter((r) => r !== d.row);
+  const at = order.indexOf(d.target) + (d.after ? 1 : 0);
+  const items = S.data.listItems || [];
+  const posAt = (r) => { const x = r && items.find((y) => y.id === r.dataset.id); return x ? posOf(x) : null; };
+  const prev = posAt(order[at - 1]);
+  const next = posAt(order[at]);
+  const pos = prev != null && next != null ? (prev + next) / 2 : prev != null ? prev + 1000 : next != null ? next - 1000 : Date.now();
+  const x = items.find((y) => y.id === d.id);
+  if (!x) return;
+  const payload = { id: x.id, pos };
+  let msg = '';
+  if (S.list.sort === 'store') {
+    const newStore = d.target.parentElement.dataset.store || '';
+    if (newStore !== (x.store || '')) { payload.store = newStore; msg = `Moved ${x.name} to ${newStore || ANYWHERE}`; }
+  }
+  const back = { id: x.id, pos: posOf(x), store: x.store || '' };
+  enqueue('moveListItem', payload, msg, msg ? () => enqueue('moveListItem', back, 'Moved back') : null);
+}
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
 
 function addListLines(text) {
   const list = currentList();
@@ -1198,7 +1416,7 @@ function addListLines(text) {
   const seen = new Set();
   const items = String(text || '').split(/\r?\n/).map((l) => parseListLine(l, list.id)).filter(Boolean)
     .filter((x) => { const k = x.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; })
-    .map((x) => ({ id: rid('x'), listId: list.id, ...x }));
+    .map((x, k) => ({ id: rid('x'), listId: list.id, pos: Date.now() + k, ...x }));
   if (!items.length) return 0;
   enqueue('addListItems', { items }, items.length === 1 ? `Added ${items[0].name}` : `Added ${items.length} items`);
   return items.length;
@@ -1286,25 +1504,20 @@ function renderMore() {
       ${admin ? `<button class="btn sm quiet danger" data-act="purge" data-id="${i.id}" data-busy>Delete</button>` : ''}
     </div>`).join('') : '<p class="day-empty">Archived and finished one-off items appear here.</p>';
 
-  const cats = S.data.categories.map((c) => `<button class="chip" data-act="cat-del" data-v="${esc(c)}" aria-label="Remove ${esc(c)}">${esc(c)}<span class="x">${ICON.x}</span></button>`).join('');
+  const digestOn = S.data.me.digest !== 'off';
 
   return `<div class="head-row"><h2 class="h">More</h2></div>
-    <section class="panel help" aria-label="How Homebase works">
-      <h2>How Homebase works</h2>
-      ${HELP_HTML}
+    <section class="panel">
+      <h2>Email</h2>
+      <label class="switch-row">
+        <span>Daily summary<small>About 8am: what's overdue, due today and in the next 3 days. On Sundays, the week ahead and last week's spending. No email on days with nothing to report.</small></span>
+        <input type="checkbox" class="switch" data-pref="digest"${digestOn ? ' checked' : ''}>
+      </label>
     </section>
     <section class="panel">
       <h2>Family members</h2>
       ${members}
       ${invite}
-    </section>
-    <section class="panel">
-      <h2>Bill categories</h2>
-      <div class="chips">${cats}</div>
-      <form id="cat-form" class="inline" style="margin-top:12px" novalidate>
-        <input name="cat" placeholder="New category" autocomplete="off" aria-label="New category">
-        <button class="btn" type="submit">Add</button>
-      </form>
     </section>
     <section class="panel">
       <h2>Appearance</h2>
@@ -1321,8 +1534,9 @@ function renderMore() {
       <div class="member">${avatar(me())}<div class="who-info">${esc(S.data.me.name)}<small>${esc(me())}</small></div>
         <button class="btn sm" data-act="signout">Sign out</button></div>
       ${installRowHTML()}
-      <div class="member"><div class="who-info">Sync${syncLine()}</div>
+      <div class="member"><div class="who-info">Sync<small>${esc(S.queue.length ? `${S.queue.length} change${S.queue.length === 1 ? '' : 's'} still saving` : S.syncedAt ? `Up to date as of ${fmtClock(S.syncedAt)}` : 'Not synced yet')}</small></div>
         <button class="btn sm" data-act="reload" data-busy>Refresh</button></div>
+      <details class="diag"><summary>Details</summary>${syncLine()}</details>
     </section>`;
 }
 
@@ -1330,7 +1544,7 @@ const HELP_HTML = `
 <details><summary>The four kinds of items</summary><div class="answer">
   <p><b>Upkeep</b> is recurring home maintenance done by a vendor, like aircon cleaning or the grease trap.</p>
   <p><b>Bills</b> have a due date and an amount. When you mark one paid, you log what was paid and who paid it.</p>
-  <p><b>Events</b> are birthdays, anniversaries and other yearly dates. They don't need ticking off. They appear in Upcoming when they're ${EVENT_HORIZON_DAYS} days away, and always on the Calendar.</p>
+  <p><b>Events</b> are birthdays, anniversaries and other yearly dates. They don't need ticking off. They appear in the list when they're ${EVENT_HORIZON_DAYS} days away, and always in the Month view.</p>
   <p><b>Tasks</b> are anything else with a date, one-off or repeating.</p>
 </div></details>
 <details><summary>Two ways to repeat</summary><div class="answer">
@@ -1342,8 +1556,9 @@ const HELP_HTML = `
   <ol><li>When you've booked, tap <b>I've booked it</b> and enter the appointment date.</li>
   <li>After the job, tap <b>It's done</b>. The date you enter sets when the next one is due.</li></ol>
 </div></details>
-<details><summary>Who can tick things off, and undoing</summary><div class="answer">
-  <p>Anyone assigned to an item can mark it done. If nobody is assigned, anyone can. The admin can tick off any item, and can use <b>Select</b> in Upcoming to mark several done at once.</p>
+<details><summary>Ticking things off, and undoing</summary><div class="answer">
+  <p>Tap the circle on the left of an item to mark it done, or paid at its usual amount. On a "Book the vendor" item, the circle opens the booking form instead. To log a different amount, a note or another date, open the item and tap <b>It's done</b> or <b>Mark paid</b>.</p>
+  <p>Anyone assigned to an item can tick it off. If nobody is assigned, anyone can, and the admin can tick off anything.</p>
   <p>Marked something by mistake? Tap <b>Undo</b> in the message that appears, or open the item and tap <b>Undo</b> (or <b>Mark unpaid</b> for a bill) on the newest record in its history. The item goes back exactly as it was, including its due date and booking.</p>
 </div></details>
 <details><summary>Archiving and deleting</summary><div class="answer">
@@ -1356,24 +1571,30 @@ const HELP_HTML = `
   <p>Open <b>Lists</b> and type an item. Add a store with <b>@</b> and a quantity or note after a comma: <b>Eggs, 2 dozen @S&amp;R</b>. Paste several lines to add them all at once.</p>
   <p>Homebase remembers where you bought each item, so next time "Eggs" goes under S&amp;R by itself. Items with no store go under <b>Anywhere</b>.</p>
   <p>Tap an item to tick it off. <b>Clear bought</b> removes ticked items, and the chips under <b>Again?</b> add recent items back with one tap. Ticks made without signal save once your phone is back online.</p>
+  <p><b>Sorting:</b> choose Store, My order, A–Z or Newest. In Store and My order, drag an item by its ≡ handle to put it where you want; in Store view, dragging it into another store's group moves it to that store. The order is shared with the family.</p>
 </div></details>
 <details><summary>Payments and spending</summary><div class="answer">
   <p>Bills ask for the amount when you mark them paid. Upkeep and tasks can log an amount too: fill in <b>Amount paid</b> when you tap <b>It's done</b>, or leave it empty if nothing was paid. A usual cost on the item fills it in for you.</p>
-  <p>The <b>Bills</b> tab totals everything paid in the chosen month, quarter or year. Under <b>Payments</b>, filter by item, category or who paid, and sort by date or amount. Every record is also in the <b>Completions</b> tab of the Google Sheet.</p>
+  <p>The <b>Money</b> tab totals everything paid in the chosen month, quarter or year. Under <b>Payments</b>, filter by item, category or who paid, and sort by date or amount. The app keeps the last 13 months on your phone; going further back shows a button to load older payments. Every record is also in the <b>Completions</b> tab of the Google Sheet.</p>
 </div></details>
 <details><summary>Google Calendar</summary><div class="answer">
   <p>Every item appears on the shared family calendar as one event at its next date, with a link back here. People assigned to an item are added as guests, so it also shows on their own calendar.</p>
-  <p><b>Colours:</b> each kind of item keeps its own colour. Anything past its date and not done turns red with <b>Overdue:</b> in front. When something is done or paid, its event stays on the date it was due, turns grey and gets a ✓, and the next one gets a fresh event. The Calendar tab here shows the same.</p>
+  <p><b>Colours:</b> each kind of item keeps its own colour. Anything past its date and not done turns red with <b>Overdue:</b> in front. When something is done or paid, its event stays on the date it was due, turns grey and gets a ✓, and the next one gets a fresh event. The Month view here shows the same.</p>
   <p><b>Changes in Calendar come back here:</b> drag an event to a new date to reschedule that one time, or edit its title or notes. Deleting an upcoming event skips that occurrence. Undo it from the item's history here. Grey done records can be moved or deleted in Calendar without changing anything here. Birthdays and other yearly dates can't be moved from Calendar.</p>
   <p><b>Adding from Calendar:</b> create an event with <b>#home</b> in the title, and it becomes a one-off task here, assigned to you.</p>
   <p><b>On the admin's calendar,</b> bills remind at 9am the day before they're due, and "Book vendor" events sit at 9am on the book-by day with a reminder then. Booked appointments, tasks and family dates use your calendar's usual reminders.</p>
   <p><b>Reminders are personal,</b> so everyone else turns them on once: on calendar.google.com, open the shared calendar's <b>Settings and sharing</b>, then add notifications under <b>Event notifications</b> and <b>All-day event notifications</b>.</p>
   <p><b>Not seeing events on your own calendar?</b> In Google Calendar settings, under <b>Events from Gmail</b> and <b>Add invitations to my calendar</b>, choose an option that includes invitations from people you know.</p>
 </div></details>
-<details><summary>Phone alerts</summary><div class="answer">
-  <p class="soon">Push alerts arrive in a later update.</p>
-  <p>On iPhone they only work when Homebase is added to the Home Screen: in Safari, tap Share, then <b>Add to Home Screen</b>, then open Homebase from its icon. You can do this now.</p>
+<details><summary>Emails and reminders</summary><div class="answer">
+  <p><b>Daily summary:</b> at about 8am, Homebase emails you what's overdue, due today and due in the next 3 days, plus family dates this week. On Sundays it covers the whole week ahead and what was spent last week. It skips days with nothing to report. Turn it off under <b>More</b>.</p>
+  <p><b>Remind:</b> open an item assigned to someone else and tap <b>Remind</b> to email them about it. One reminder per item every 6 hours.</p>
+  <p class="soon">Phone notifications come in a later update. On iPhone they'll only work when Homebase is on the Home Screen: in Safari, tap Share, then <b>Add to Home Screen</b>.</p>
 </div></details>`;
+
+function openHelp() {
+  openSheet(`${sheetHead('How Homebase works')}<div class="sheet-body help">${HELP_HTML}</div>`);
+}
 
 /* ================= Sheets (full-screen on phones) ================= */
 const sheets = [];
@@ -1486,7 +1707,7 @@ function openDetail(id) {
     if (i.recurMode !== 'none') acts.push('<button class="btn quiet" data-act="skip">Skip this one</button>');
   }
 
-  const hist = S.data.completions.filter((c) => c.itemId === id)
+  const hist = allCompletions().filter((c) => c.itemId === id)
     .sort((a, b) => b.doneDate.localeCompare(a.doneDate) || String(b.at).localeCompare(String(a.at)));
   const paid = hist.filter((c) => c.kind === 'done' && c.amount !== '').slice(0, 12).reverse();
   let spark = '';
@@ -1511,8 +1732,12 @@ function openDetail(id) {
     return `<li><span class="what">${what}<small>${fmtLong(c.doneDate)}, logged by ${esc(displayName(c.by))}${c.note ? '. ' + esc(c.note) : ''}</small></span>${btn}</li>`;
   }).join('')}</ul>` : '';
 
+  const others = assignees(i).filter((e) => e !== me())
+    .filter((e) => { const u = S.data.users.find((x) => x.email === e); return u && u.status === 'active'; });
+  const remind = i.status === 'active' && others.length
+    ? `<button class="btn quiet" data-act="remind">Remind ${esc(others.map((e) => displayName(e).split(' ')[0]).join(' and '))}</button>` : '';
   const manage = i.status === 'active'
-    ? `<div class="actions" style="margin-top:18px"><button class="btn" data-act="edit">Edit</button><button class="btn quiet danger" data-act="archive">Archive</button></div>`
+    ? `<div class="actions" style="margin-top:18px"><button class="btn" data-act="edit">Edit</button>${remind}<button class="btn quiet danger" data-act="archive">Archive</button></div>`
     : `<div class="actions" style="margin-top:18px"><button class="btn" data-act="restore" data-id="${i.id}">${i.status === 'done' ? 'Reopen' : 'Restore'}</button></div>`;
 
   openSheet(`${sheetHead(TYPES[i.type].label)}
@@ -1561,13 +1786,31 @@ function openBook(i) {
 }
 
 /* ----- Add / edit ----- */
+/** Starting points for common household items; everything can be changed before saving. */
+const PRESETS = [
+  { title: 'Aircon cleaning', type: 'upkeep', flow: 'two', leadDays: '14', recurMode: 'after', afterDays: '90', category: 'Household services' },
+  { title: 'Grease trap cleaning', type: 'upkeep', flow: 'two', leadDays: '7', recurMode: 'after', afterDays: '90', category: 'Household services' },
+  { title: 'Deep cleaning', type: 'upkeep', flow: 'two', leadDays: '14', recurMode: 'after', afterDays: '180', category: 'Household services' },
+  { title: 'Meralco', type: 'bill', recurMode: 'fixed', freq: 'monthly', interval: '1', category: 'Utilities' },
+  { title: 'Water', type: 'bill', recurMode: 'fixed', freq: 'monthly', interval: '1', category: 'Utilities' },
+  { title: 'Internet', type: 'bill', recurMode: 'fixed', freq: 'monthly', interval: '1', category: 'Internet & phone' },
+  { title: 'Condo dues', type: 'bill', recurMode: 'fixed', freq: 'monthly', interval: '1', category: 'Condo dues' },
+  { title: 'Birthday', type: 'event', eventKind: 'birthday', showYears: 'yes' },
+];
+
 function openTypePicker() {
   const tiles = Object.entries(TYPES).map(([k, t]) => `<button class="type-tile t-${k}" data-act="add-type" data-v="${k}"><b>${t.label}</b><span>${t.hint}</span></button>`).join('');
-  openSheet(`${sheetHead('Add')}<div class="sheet-body"><div class="type-grid">${tiles}</div></div>`, { small: true });
+  const quick = PRESETS.map((p, k) => `<button class="chip t-${p.type}" data-act="add-preset" data-v="${k}"><span class="dot"></span>${esc(p.title)}</button>`).join('');
+  openSheet(`${sheetHead('Add')}<div class="sheet-body">
+    <div class="type-grid">${tiles}</div>
+    <h3 class="section-h">Quick start</h3>
+    <div class="chips presets">${quick}</div>
+    <p class="hint">Fills in a typical schedule you can change before saving.</p>
+  </div>`, { small: true });
 }
 
-function openForm(type, it) {
-  const e = it || {};
+function openForm(type, it, preset) {
+  const e = it || preset || {};
   type = it ? it.type : type;
   const assigned = new Set(it ? assignees(it) : [me()]);
   const recur = e.recurMode && e.recurMode !== 'yearly' ? e.recurMode : (type === 'bill' ? 'fixed' : type === 'upkeep' ? 'after' : 'none');
@@ -1586,6 +1829,7 @@ function openForm(type, it) {
     </select></label>
     <label class="field"><span>Date</span><input name="eventDate" type="date" required value="${esc(e.eventDate || '')}"><span class="hint">Use the original date, such as the birth year or wedding year.</span></label>
     <label class="check"><input type="checkbox" name="showYears" value="yes"${e.showYears !== 'no' ? ' checked' : ''}> Show age or years</label>`;
+  const titleValue = preset && preset.title === 'Birthday' ? '' : (e.title || '');
 
   const catOptions = (cur) => S.data.categories.map((c) => `<option${cur === c ? ' selected' : ''}>${esc(c)}</option>`).join('')
     + (cur && !S.data.categories.includes(cur) ? `<option selected>${esc(cur)}</option>` : '');
@@ -1638,7 +1882,7 @@ function openForm(type, it) {
 
   const html = `${sheetHead(`${it ? 'Edit' : 'New'} ${TYPES[type].label.toLowerCase()}`, '<button class="btn sm primary" type="submit" form="item-form">Save</button>')}
     <form id="item-form" class="sheet-body form t-${type}" data-type="${type}" data-id="${esc(e.id || '')}" data-new-id="${rid('i')}" novalidate>
-      <label class="field"><span>Title</span><input name="title" required autocomplete="off" value="${esc(e.title || '')}" placeholder="${esc(placeholders[type])}"></label>
+      <label class="field"><span>Title</span><input name="title" required autocomplete="off" value="${esc(titleValue)}" placeholder="${esc(placeholders[type])}"></label>
       ${eventFields}${flowFields}${dueFields}${billFields}${recurFields}${costFields}
       <fieldset class="field"><legend>${type === 'event' ? 'Who gets reminded' : 'Assigned to'}</legend><div class="chips">${people}</div>
         <span class="hint">${type === 'event' ? 'Optional.' : 'Leave empty to let anyone tick it off.'}</span></fieldset>
@@ -1746,39 +1990,64 @@ document.addEventListener('click', async (ev) => {
     case 'tab':
       S.tab = a.dataset.tab;
       if (S.tab === 'lists') S.list.store = '';
-      if (S.tab !== 'upcoming') { S.selecting = false; S.picked.clear(); }
       render(); window.scrollTo(0, 0); break;
+    case 'help': openHelp(); break;
     case 'who': S.who = v; store.set('hb_who', v); render(); break;
     case 'type': S.typeFilter = v; render(); break;
-    case 'open': {
-      const id = a.dataset.id;
-      const i = itemById(id);
-      if (S.selecting && S.tab === 'upcoming' && i && canComplete(i)) {
-        if (S.picked.has(id)) S.picked.delete(id); else S.picked.add(id);
-        render();
-      } else {
-        openDetail(id);
-      }
+    case 'open': openDetail(a.dataset.id); break;
+    case 'home-view': S.homeView = v; store.set('hb_view', v); render(); break;
+    case 'recent-more': S.recentAll = !S.recentAll; render(); break;
+    case 'quick-done': {
+      const i = itemById(a.dataset.id);
+      if (!i || !canComplete(i)) break;
+      if (view(i).stage === 'to_book') { openBook(i); break; } // booking needs a date
+      const cid = rid('c');
+      const isBill = i.type === 'bill';
+      const amt = i.amount && !isNaN(Number(i.amount)) ? i.amount : '';
+      enqueue('complete', { id: i.id, cid, doneDate: today(), amount: amt, paidBy: me(), useUsual: false },
+        `${i.title} ${isBill ? 'paid' : 'done'}${amt ? ' · ' + peso(amt) : ''}`,
+        () => enqueue('undoCompletion', { id: cid }, isBill ? 'Marked unpaid' : 'Undone'));
       break;
     }
-    case 'select': S.selecting = !S.selecting; S.picked.clear(); render(); break;
-    case 'bulk-done': {
-      const n = S.picked.size;
-      if (!n || !confirm(`Mark ${n} item${n === 1 ? '' : 's'} done for today? Bills are logged at their usual amount.`)) break;
-      const entries = [...S.picked].map((id) => ({ id, cid: rid('c') }));
-      S.selecting = false; S.picked.clear();
-      enqueue('bulkComplete', { items: entries }, `Marked ${n} done`);
+    case 'go-bills': S.tab = 'home'; S.homeView = 'list'; S.typeFilter = 'bill'; render(); window.scrollTo(0, 0); break;
+    case 'cats-edit': openCategories(); break;
+    case 'load-older': {
+      const from = a.dataset.from;
+      a.disabled = true;
+      try {
+        const j = await api('history', { from }, { raw: true, retry: true });
+        const seen = new Set(S.older.map((c) => c.id));
+        S.older = S.older.concat((j.history || []).filter((c) => !seen.has(c.id)));
+        S.olderFrom = from;
+        render();
+      } catch (e) { handleErr(e); a.disabled = false; }
+      break;
+    }
+    case 'remind': {
+      const i = itemById(sheetItemId);
+      if (!i) break;
+      a.disabled = true;
+      try {
+        const j = await api('remind', { id: i.id }, { raw: true });
+        toast(`Reminder emailed to ${(j.sentTo || []).join(' and ')}`);
+      } catch (e) { handleErr(e); }
+      a.disabled = false;
+      break;
+    }
+    case 'list-sort': S.list.sort = v; store.set('hb_list_sort', v); render(); break;
+    case 'add-preset': {
+      const pre = PRESETS[Number(v)];
+      if (!pre) break;
+      closeSheet();
+      openForm(pre.type, null, pre);
       break;
     }
 
-    case 'cal-mode': S.cal.mode = v; render(); break;
     case 'cal-prev':
-    case 'cal-next': {
-      const dir = act === 'cal-next' ? 1 : -1;
-      if (S.cal.mode === 'month') { S.cal.cursor = addMonths(S.cal.cursor, dir); S.cal.selected = S.cal.cursor; }
-      else { S.cal.cursor = addDays(S.cal.cursor, 7 * dir); }
+    case 'cal-next':
+      S.cal.cursor = addMonths(S.cal.cursor, act === 'cal-next' ? 1 : -1);
+      S.cal.selected = S.cal.cursor;
       render(); break;
-    }
     case 'cal-today': S.cal.cursor = today(); S.cal.selected = today(); render(); break;
     case 'cal-day':
       S.cal.selected = a.dataset.d;
@@ -1797,7 +2066,9 @@ document.addEventListener('click', async (ev) => {
       else S.bills.cats = S.bills.cats.includes(v) ? S.bills.cats.filter((c) => c !== v) : [...S.bills.cats, v];
       render(); break;
 
-    case 'add': openTypePicker(); break;
+    case 'add':
+      if (S.tab === 'lists' && $('#list-add textarea')) { window.scrollTo(0, 0); $('#list-add textarea').focus(); break; }
+      openTypePicker(); break;
     case 'add-type': closeSheet(); openForm(v); break;
     case 'edit': openForm(null, itemById(sheetItemId)); break;
     case 'done': openComplete(itemById(sheetItemId)); break;
@@ -1842,6 +2113,7 @@ document.addEventListener('click', async (ev) => {
     case 'cat-del':
       if (!confirm(`Remove the "${v}" category? Past payments keep it.`)) break;
       enqueue('saveCategories', { categories: S.data.categories.filter((c) => c !== v) }, 'Category removed');
+      closeAllSheets(); openCategories();
       break;
     case 'user-reinvite':
       enqueue('inviteUser', {
@@ -1858,10 +2130,13 @@ document.addEventListener('click', async (ev) => {
 });
 
 document.addEventListener('change', (ev) => {
-  const sel = ev.target.closest('select[data-pay]');
-  if (!sel) return;
-  S.bills[sel.dataset.pay] = sel.value;
-  render();
+  const t = ev.target;
+  if (t.matches('select[data-pay]')) { S.bills[t.dataset.pay] = t.value; render(); return; }
+  if (t.matches('select[data-act="user-role"]')) { enqueue('updateUser', { email: t.dataset.email, role: t.value }, 'Role updated'); return; }
+  if (t.matches('input[data-pref="digest"]')) {
+    const on = t.checked;
+    enqueue('setPrefs', { digest: on ? 'on' : 'off' }, on ? 'Daily email on' : 'Daily email off');
+  }
 });
 
 // Lists quick-add: Enter adds, Shift+Enter makes a new line; the box grows with pasted lines.
@@ -1876,12 +2151,6 @@ document.addEventListener('input', (ev) => {
     ev.target.style.height = 'auto';
     ev.target.style.height = Math.min(ev.target.scrollHeight, 180) + 'px';
   }
-});
-
-document.addEventListener('change', async (ev) => {
-  const s = ev.target.closest('select[data-act="user-role"]');
-  if (!s) return;
-  enqueue('updateUser', { email: s.dataset.email, role: s.value }, 'Role updated');
 });
 
 document.addEventListener('submit', async (ev) => {
@@ -1967,6 +2236,7 @@ document.addEventListener('submit', async (ev) => {
     if (!cat) return;
     if (S.data.categories.some((c) => c.toLowerCase() === cat.toLowerCase())) { toast('That category already exists.', true); return; }
     enqueue('saveCategories', { categories: [...S.data.categories, cat] }, 'Category added');
+    closeAllSheets(); openCategories();
   }
 });
 
